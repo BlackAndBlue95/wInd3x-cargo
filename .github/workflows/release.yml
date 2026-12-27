@@ -3,11 +3,16 @@
 # Actions tab) and it produces five assets, named to match what the installer looks
 # for: wInd3x-<arch>-<os>.
 #
-# Each OS builds natively: wInd3x uses cgo (gousb -> libusb), which does not
-# cross-compile. libusb is linked statically on macOS and Linux so the binary runs
-# with nothing pre-installed. Windows is the one to watch: if the MSYS2 libusb has no
-# static archive, the build trips the objdump check below; then drop the -static flag
-# and ship libusb-1.0.dll beside the .exe.
+# Each build is native except the two macOS binaries, which are both produced on one
+# Intel runner: clang cross-targets arm64 with -arch, so an Apple-silicon binary falls
+# out of the same machine. That is deliberate. GitHub's hosted arm64 macOS runners are
+# scarce and routinely never get assigned at all -- the job sits queued for hours and is
+# then cancelled -- while the Intel runner is always available in seconds. wInd3x uses
+# cgo (gousb -> libusb), which does not cross-compile between OSes, so Linux and Windows
+# still build on their own runners. libusb is linked statically on macOS and Linux so the
+# binary runs with nothing pre-installed. Windows is the one to watch: if the MSYS2 libusb
+# has no static archive, the build trips the objdump check below; then drop the -static
+# flag and ship libusb-1.0.dll beside the .exe.
 #
 # Before the first run: enable Actions in this repo's Settings > Actions, and keep the
 # repo public so the free ubuntu-24.04-arm runner is available.
@@ -31,10 +36,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            asset: wInd3x-aarch64-macos
-          - os: macos-15-intel
-            asset: wInd3x-x86_64-macos
           - os: ubuntu-24.04
             asset: wInd3x-x86_64-linux
           - os: ubuntu-24.04-arm
@@ -50,18 +51,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install pkg-config (macOS)
-        if: runner.os == 'macOS'
-        run: brew install pkgconf
-
       - name: Install pkg-config (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config
 
-      - name: Build static libusb (macOS and Linux)
-        if: runner.os != 'Windows'
+      - name: Build static libusb (Linux)
+        if: runner.os == 'Linux'
         env:
           PREFIX: ${{ runner.temp }}/libusb
         run: |
@@ -72,23 +69,14 @@ jobs:
           make -j"$(getconf _NPROCESSORS_ONLN)"
           make install
 
-      - name: Build wInd3x (macOS and Linux)
-        if: runner.os != 'Windows'
+      - name: Build wInd3x (Linux)
+        if: runner.os == 'Linux'
         env:
           CGO_ENABLED: '1'
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
           PKG_CONFIG_LIBDIR: ${{ runner.temp }}/libusb/lib/pkgconfig
-          CGO_LDFLAGS: ${{ runner.os == 'macOS' && '-framework IOKit -framework CoreFoundation' || '' }}
         run: |
           go build -trimpath -ldflags='-s -w' -o "${{ matrix.asset }}" ./cmd/wInd3x
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            otool -L "${{ matrix.asset }}"
-            if otool -L "${{ matrix.asset }}" | grep -q libusb; then
-              echo "libusb is still linked dynamically"; exit 1
-            fi
-          else
-            ldd "${{ matrix.asset }}" || true
-          fi
+          ldd "${{ matrix.asset }}" || true
 
       - name: Set up MSYS2 (Windows)
         if: runner.os == 'Windows'
@@ -126,8 +114,75 @@ jobs:
           path: ${{ matrix.asset }}
           if-no-files-found: error
 
+  build-macos:
+    # Both macOS binaries come off this one Intel runner (see the note at the top of the
+    # file for why we do not use an arm64 macOS runner). clang builds each arch with
+    # -arch; libusb is built statically once per arch and the matching archive is linked
+    # in, so neither binary needs libusb present at run time. file/lipo/otool read the
+    # Mach-O headers, so they verify the arm64 binary fine from the x86_64 host.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pkg-config
+        run: brew install pkgconf
+
+      - name: Build static libusb for both arches
+        run: |
+          curl -fsSL -o libusb.tar.bz2 "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          for arch in x86_64 arm64; do
+            case "$arch" in
+              x86_64) host=x86_64-apple-darwin ;;
+              arm64)  host=aarch64-apple-darwin ;;
+            esac
+            rm -rf "src-$arch"; mkdir "src-$arch"
+            tar xjf libusb.tar.bz2 -C "src-$arch" --strip-components=1
+            ( cd "src-$arch"
+              ./configure --prefix="${{ runner.temp }}/libusb-$arch" \
+                --host="$host" --disable-shared --enable-static --disable-udev \
+                CC="clang -arch $arch" CFLAGS="-arch $arch -mmacosx-version-min=11.0"
+              make -j"$(getconf _NPROCESSORS_ONLN)"
+              make install )
+          done
+
+      - name: Build wInd3x for both arches
+        env:
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          CGO_LDFLAGS: '-framework IOKit -framework CoreFoundation'
+        run: |
+          for arch in x86_64 arm64; do
+            case "$arch" in
+              x86_64) goarch=amd64; asset=wInd3x-x86_64-macos ;;
+              arm64)  goarch=arm64; asset=wInd3x-aarch64-macos ;;
+            esac
+            GOARCH="$goarch" \
+            CC="clang -arch $arch" \
+            PKG_CONFIG_LIBDIR="${{ runner.temp }}/libusb-$arch/lib/pkgconfig" \
+            go build -trimpath -ldflags='-s -w' -o "$asset" ./cmd/wInd3x
+            echo "== $asset =="
+            file "$asset"
+            lipo -archs "$asset"
+            if otool -L "$asset" | grep -q libusb; then
+              echo "libusb is still linked dynamically in $asset"; exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wInd3x-macos
+          path: |
+            wInd3x-x86_64-macos
+            wInd3x-aarch64-macos
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
