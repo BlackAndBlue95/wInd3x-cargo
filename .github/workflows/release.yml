@@ -1,0 +1,143 @@
+# Builds wInd3x for every platform the Rouille installer needs and attaches the
+# binaries to a GitHub Release. Push a tag like v1.0.0 (or run it by hand from the
+# Actions tab) and it produces five assets, named to match what the installer looks
+# for: wInd3x-<arch>-<os>.
+#
+# Each OS builds natively: wInd3x uses cgo (gousb -> libusb), which does not
+# cross-compile. libusb is linked statically on macOS and Linux so the binary runs
+# with nothing pre-installed. Windows is the one to watch: if the MSYS2 libusb has no
+# static archive, the build trips the objdump check below; then drop the -static flag
+# and ship libusb-1.0.dll beside the .exe.
+#
+# Before the first run: enable Actions in this repo's Settings > Actions, and keep the
+# repo public so the free ubuntu-24.04-arm runner is available.
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LIBUSB_VERSION: '1.0.30'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            asset: wInd3x-aarch64-macos
+          - os: macos-15-intel
+            asset: wInd3x-x86_64-macos
+          - os: ubuntu-24.04
+            asset: wInd3x-x86_64-linux
+          - os: ubuntu-24.04-arm
+            asset: wInd3x-aarch64-linux
+          - os: windows-latest
+            asset: wInd3x-x86_64-windows.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pkg-config (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pkgconf
+
+      - name: Install pkg-config (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config
+
+      - name: Build static libusb (macOS and Linux)
+        if: runner.os != 'Windows'
+        env:
+          PREFIX: ${{ runner.temp }}/libusb
+        run: |
+          curl -fsSL -o libusb.tar.bz2 "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xjf libusb.tar.bz2
+          cd "libusb-${LIBUSB_VERSION}"
+          ./configure --prefix="$PREFIX" --disable-shared --enable-static --disable-udev
+          make -j"$(getconf _NPROCESSORS_ONLN)"
+          make install
+
+      - name: Build wInd3x (macOS and Linux)
+        if: runner.os != 'Windows'
+        env:
+          CGO_ENABLED: '1'
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          PKG_CONFIG_LIBDIR: ${{ runner.temp }}/libusb/lib/pkgconfig
+          CGO_LDFLAGS: ${{ runner.os == 'macOS' && '-framework IOKit -framework CoreFoundation' || '' }}
+        run: |
+          go build -trimpath -ldflags='-s -w' -o "${{ matrix.asset }}" ./cmd/wInd3x
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            otool -L "${{ matrix.asset }}"
+            if otool -L "${{ matrix.asset }}" | grep -q libusb; then
+              echo "libusb is still linked dynamically"; exit 1
+            fi
+          else
+            ldd "${{ matrix.asset }}" || true
+          fi
+
+      - name: Set up MSYS2 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-libusb
+
+      - name: Build wInd3x (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          CGO_ENABLED: '1'
+          # A static libusb on Windows needs its backend's system libs; pkg-config omits
+          # them without --static. If the first run fails to link, adjust this set from the
+          # errors. If MSYS2 ships no static libusb.a, drop -static below and ship the DLL.
+          CGO_LDFLAGS: '-lsetupapi -lole32'
+        run: |
+          go build -trimpath -ldflags="-s -w -extldflags '-static'" -o "${{ matrix.asset }}" ./cmd/wInd3x
+          if objdump -p "${{ matrix.asset }}" | grep -i 'DLL Name' | grep -qi usb; then
+            echo "libusb DLL is still imported"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
