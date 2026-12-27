@@ -94,13 +94,16 @@ jobs:
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          # UCRT64, not the deprecated MINGW64 environment — libusb is no longer
+          # built for MINGW64 (pacman: "target not found"). UCRT64 links against the
+          # Universal C Runtime, present on Windows 10+.
+          msystem: UCRT64
           path-type: inherit
           update: false
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-libusb
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libusb
 
       - name: Build wInd3x (Windows)
         if: runner.os == 'Windows'
